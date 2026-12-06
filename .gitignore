@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+
+# C/C++ build outputs
+mpi_c/build/
+mpi_c/pfilter
+mpi_c/seq_filter
+*.o
+*.obj
+*.exe
+*.out
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

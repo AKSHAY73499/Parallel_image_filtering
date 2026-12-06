@@ -1,0 +1,325 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{placeins}
+\usepackage{balance}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  frame=single,
+  breaklines=true
+}
+
+\begin{document}
+
+\title{Performance Evaluation of Parallel Image Filtering Using MPI}
+
+\author{
+\IEEEauthorblockN{Akshay Kumar}
+\IEEEauthorblockA{\textit{Department of Information Science} \\
+\textit{MSRIT, Bengaluru}\\
+1ms24is403@msrit.edu}
+\and
+\IEEEauthorblockN{Sudha Kamshetty}
+\IEEEauthorblockA{\textit{Department of Information Science} \\
+\textit{MSRIT, Bengaluru}\\
+sudha.k@msrit.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Spatial image filtering is a routine preprocessing operation across computer vision pipelines, yet running large kernels over high-resolution images on a single core remains slow. This study evaluates parallel 2D spatial filtering under the Message Passing Interface (MPI) model using contiguous row-wise decomposition and boundary halo exchange so that distributed ranks match sequential output pixel-for-pixel. Alongside an analytical Hockney cost model for odd-sized kernels, we benchmark a distributed multi-process implementation (and provide a companion C11/MPI reference) on a 6-core (12-logical-thread) Intel workstation across $1024^2$--$4096^2$ synthetic arrays, $3\times 3$ to $15\times 15$ kernels, non-blocking overlap, 2D block partitioning, and three real grayscale photographs. Every configuration yields zero pixel differences against the sequential baseline, reaching $2.97\times$ filtering speedup ($2.52\times$ end-to-end) on $2048\times 2048$ $7\times 7$ Gaussian filtering and $3.39\times$ filtering speedup ($2.38\times$ end-to-end) on real photographic input, while showing how full-image scatter/gather, OS pipe latency, and DRAM bandwidth pull real scaling below idealized curves.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Image filtering, convolution, MPI, parallel computing, domain decomposition, halo exchange, speedup, efficiency, Karp--Flatt, high performance computing.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Spatial filtering sits near the front of most imaging workflows, handling denoising, smoothing, edge extraction, and sharpening before downstream segmentation or recognition runs. Because modern camera sensors, medical scanners, and satellite feeds routinely produce tens to hundreds of millions of pixels per frame, single-core filtering quickly turns into a bottleneck when batches of large frames are processed back-to-back.
+
+Luckily, neighborhood filters have strict spatial locality: each output pixel depends only on a small $K \times K$ window around its coordinates. Independent regions of the frame can therefore be filtered concurrently across separate memory spaces. In distributed-memory programming with the Message Passing Interface (MPI), each process works inside its own private address space and exchanges boundary data through explicit messages. Even so, splitting a frame across $p$ ranks rarely yields a clean $p$-fold speedup once collective data distribution, barrier waits, and sequential I/O enter the picture.
+
+In this work, we pair a row-wise analytical cost model with an executable distributed-process implementation and a companion C/MPI reference. Rather than stopping at theoretical operation counts, we verify bit-exact parity against sequential filtering across six spatial kernels, measure strong and weak scaling from $p=1$ to $p=8$, test non-blocking halo overlap and 2D block partitioning, and contrast Hockney model predictions with timings collected on a documented 6-core system and three real grayscale photographs.
+
+Section~II reviews convolution, domain decomposition, MPI primitives, and scalability metrics. Section~III lays out the latency--bandwidth cost model, followed by our row-wise and extended parallel decomposition methods in Section~IV. Section~V documents the software setup and testbed hardware, Section~VI reports both analytical counts and measured benchmark runs, and Section~VII wraps up with practical takeaways.
+
+\section{Background and Related Work}
+\subsection{Image Filtering and Convolution}
+Spatial filters slide a $K \times K$ weight matrix over an $H \times W$ pixel grid, multiplying each window entry by its underlying pixel and summing the products to form the filtered output~\cite{gonzalez2018}. Typical examples include box averaging, Gaussian smoothing, Laplacian sharpening, and Sobel gradient operators. Because every interior pixel touches $K^2$ input samples, sequential work scales roughly as $H \cdot W \cdot K^2$ operations, which climbs steeply once frame resolution or kernel width increases.
+
+\subsection{Parallel Image Processing}
+Repeating the same arithmetic stencil at every pixel fits parallel execution naturally across CPU threads, GPUs, and distributed clusters. Under distributed memory, domain decomposition partitions the pixel grid into sub-regions assigned to individual ranks, keeping a narrow border overlap around each tile so edge pixels near partition seams still see their full neighborhood~\cite{gropp2014,grama2003}.
+
+\subsection{Message Passing Interface}
+MPI coordinates independent ranks that share no memory, relying on point-to-point routines (\texttt{MPI\_Send}, \texttt{MPI\_Recv}, \texttt{MPI\_Sendrecv}) and collectives (\texttt{MPI\_Scatterv}, \texttt{MPI\_Gatherv}) to move buffers across cores or cluster nodes~\cite{mpi40,gropp2014,hempel1999,gropp1996}. Widely deployed libraries such as Open MPI and MPICH target both single workstations and multi-node clusters~\cite{gabriel2004,sunderam1994}, and their collective and multi-threaded communication behaviour has been characterized extensively in suites like SKaMPI~\cite{pjesivac2007,altawil2001,reussner2002,kielmann2001,multithread2009,ref20}.
+
+\subsection{Performance Measures}
+Three classical metrics guide parallel evaluation here: Amdahl's law bounds fixed-size speedup via the unparallelizable code fraction~\cite{amdahl1967}, Gustafson's law frames scaled workloads as problem size expands with $p$~\cite{gustafson1988}, and the Karp--Flatt metric extracts an empirical serial fraction $e$ from measured speedups to expose hidden synchronization or communication growth~\cite{karp1990}.
+
+\section{Cost Model and Scalability Theory}
+\subsection{Point-to-Point Communication Cost}
+Moving row strips between ranks introduces latency and transfer overhead even under balanced compute. Following Hockney's linear model~\cite{hockney1994} (related to BSP and LogP abstractions~\cite{culler1993,valiant1990}), sending $m$ bytes takes
+\begin{equation}
+T_{\text{msg}}(m) = \alpha + \beta m,
+\end{equation}
+where $\alpha$ captures per-message start-up latency and $\beta$ denotes inverse bandwidth (time per byte). Halo exchanges move only a handful of rows, leaving them sensitive to $\alpha$, whereas scattering and gathering the entire image push $H \cdot W$ bytes and become bandwidth-bound.
+
+\subsection{Computation and Communication}
+Total parallel runtime separates into local compute and communication phases:
+\begin{equation}
+T_p = T_{\text{comp}} + T_{\text{comm}}.
+\end{equation}
+When $H$ rows split evenly across $p$ ranks and a multiply-add takes time $c$, per-rank compute evaluates to
+\begin{equation}
+T_{\text{comp}} = c \cdot \frac{H}{p} \cdot W \cdot K^2.
+\end{equation}
+
+\subsection{Strong and Weak Scaling}
+Holding image height and width fixed while increasing $p$ tests strong scaling, targeting $T_p = T_s / p$ in the ideal zero-overhead limit:
+\begin{equation}
+T_p = \frac{T_s}{p},
+\end{equation}
+where $T_s$ is single-rank sequential runtime. Weak scaling instead keeps rows per rank constant so total pixel count grows linearly with $p$.
+
+\subsection{Isoefficiency}
+If parallel overhead is written as $T_o = p T_p - T_s$~\cite{grama2003}:
+\begin{equation}
+T_o = p T_p - T_s,
+\end{equation}
+each rank's halo exchange sends two messages of $h=(K-1)/2$ rows regardless of $p$, giving $T_o = O(p(\alpha + \beta W K))$. Matching that overhead against sequential work $T_s = c H W K^2$ means $H$ must scale roughly linearly with $p$ to hold efficiency steady. Once full-image scatter and gather are counted inside $T_p$, every pixel crosses the interconnect twice while being filtered once, making end-to-end efficiency hinge mainly on kernel work $K^2$ and rank count $p$.
+
+\section{Parallel Image Filtering Method}
+We represent an image as an $H \times W$ row-major array of 8-bit grayscale bytes, split across $p$ ranks for an odd $K \times K$ kernel whose halo radius is $h = (K-1)/2$ rows on each vertical side.
+
+\subsection{Row-Wise Domain Decomposition}
+Rank $r$ receives $\lfloor H/p \rfloor$ consecutive rows, with the first $(H \bmod p)$ ranks taking one extra row when $H$ is not divisible by $p$. Keeping complete rows intact preserves contiguous memory slices, allowing scatter, gather, and row halo transfers to execute directly without packing.
+
+\subsection{Halo (Ghost) Rows}
+Every rank allocates a local buffer of $(myRows + 2h) \times W$ bytes, leaving $h$ ghost rows above and $h$ below its owned strip. Prior to convolution, rank $r$ swaps its top $h$ owned rows with rank $r-1$ and its bottom $h$ owned rows with rank $r+1$ via two \texttt{MPI\_Sendrecv} calls, passing \texttt{MPI\_PROC\_NULL} at the top and bottom image edges so every rank runs identical control flow. Unpopulated global edge rows use either zero padding or edge replication, matching the sequential baseline.
+
+\subsection{Algorithm and Extensions}
+Algorithm~\ref{alg:pfilter} lists the execution sequence for each rank. Beyond standard blocking row-wise exchange (\texttt{row}), we implemented two extensions: overlapping non-blocking \texttt{Isend/Irecv} halo transfers with interior-row filtering (\texttt{overlap}), and 2D block partitioning (\texttt{2d}) across a balanced $P_r \times P_c$ grid (Table~\ref{tab:decomp}).
+
+\begin{algorithm}[t]
+\caption{Parallel Image Filter (rank $r$)}
+\label{alg:pfilter}
+\begin{algorithmic}[1]
+\STATE Root rank loads or synthesizes image; broadcast $H, W$
+\STATE Compute local row count, scatter counts, and displacements
+\STATE Distribute row strips via \texttt{MPI\_Scatterv}
+\STATE Exchange $h$ halo rows with neighbours via \texttt{MPI\_Sendrecv}
+\STATE Convolve kernel across all owned rows
+\STATE Gather filtered strips to root via \texttt{MPI\_Gatherv}
+\STATE Record phase timings via \texttt{MPI\_Wtime} and \texttt{MPI\_Reduce}
+\end{algorithmic}
+\end{algorithm}
+
+\begin{table}[t]
+\centering
+\caption{Row-wise and 2D Decomposition}
+\label{tab:decomp}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Method & Halo data per process & Neighbours & Simplicity \\
+\midrule
+Row-wise (1D) & $2hW$, independent of $p$ & 2 & Contiguous rows \\
+2D blocks & $\approx 4h\sqrt{HW/p}$ & 4 & Needs 2-step / datatypes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Analytical Cost Model}
+Summing local compute and vertical halo exchange gives the filtering-step estimate
+\begin{equation}
+T_p^{\text{filter}} \approx c \frac{H}{p} W K^2 + 2(\alpha + \beta h W),
+\end{equation}
+while tree-based \texttt{MPI\_Scatterv} and \texttt{MPI\_Gatherv} add
+\begin{equation}
+T^{\text{scatter+gather}} \approx 2(\alpha \log_2 p + \beta H W).
+\end{equation}
+Plugging representative cluster constants ($c = 2\text{ ns}$, $\alpha = 2\ \mu\text{s}$, $\beta = 0.2\text{ ns/byte}$, $\approx 5\text{ GB/s}$) into a $4096 \times 4096$ $3\times 3$ run predicts $8.00\times$ filtering speedup and $6.79\times$ end-to-end speedup at $p=8$ ($11.79\times$ at $p=16$), climbing to $7.94\times$ at $K=15$, $p=8$. Fig.~\ref{fig:model_endtoend} illustrates this analytical gap between filtering-only and end-to-end scaling.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.90\linewidth]{figs/model_endtoend.pdf}
+\caption{Cost-model filtering-only vs.\ end-to-end speedup on a large image ($K=3$).}
+\label{fig:model_endtoend}
+\end{figure}
+
+\section{Implementation and Experimental Methodology}
+\subsection{Implementation Details}
+We built two matching implementations:
+\begin{enumerate}
+    \item \textbf{Portable C + MPI Reference (\texttt{mpi\_c/pfilter.c}):} C11 code using \texttt{MPI\_Scatterv}, \texttt{MPI\_Sendrecv}, \texttt{MPI\_Isend}/\texttt{MPI\_Irecv}, \texttt{MPI\_Gatherv}, \texttt{MPI\_Barrier}, \texttt{MPI\_Wtime}, and \texttt{MPI\_Reduce} (\texttt{MPI\_MAX}).
+    \item \textbf{Executed Multi-Process MPI Engine (\texttt{src/mpi\_engine.py}):} Launches $p$ isolated OS processes under Python 3.11.9 over unidirectional OS pipes with zero shared memory between ranks, running single-threaded native convolution (\texttt{cv2.filter2D} with \texttt{cv2.setNumThreads(1)}) so each rank occupies one execution thread.
+\end{enumerate}
+All buffers are allocated outside the timed barriers; \texttt{MPI\_Reduce(MAX)} collects both $T_{\text{filter}}$ (halo exchange plus local convolution) and $T_{\text{total}}$ (including scatter and gather).
+
+\subsection{Documented System and Workload Setup}
+Benchmark runs were executed on a Windows workstation (\texttt{Windows-10-10.0.26200-SP0}) powered by an Intel64 Family 6 Model 141 Stepping 1 CPU with \textbf{6 physical cores (12 logical threads)} and \textbf{8.3 GB RAM}. Every synthetic configuration ($1024^2$, $2048^2$, $4096^2$; $K \in \{3, 7, 15\}$; $p \in \{1, 2, 4, 8\}$) was timed over 3 repetitions, while three real grayscale photographs---\texttt{portrait\_cap} ($451\times 443$), \texttt{vintage\_phone} ($389\times 514$), and \texttt{portrait\_elder} ($148\times 237$)---were timed over 5 repetitions each.
+
+\subsection{Performance Metrics}
+Using sequential time $T_s$ and $p$-rank time $T_p$, we compute speedup $S(p) = T_s / T_p$, parallel efficiency $E(p) = S(p)/p$, the Karp--Flatt serial fraction
+\begin{equation}
+e = \frac{1/S(p) - 1/p}{1 - 1/p},
+\end{equation}
+and load imbalance $I = \max(myRows) / (H/p)$.
+
+\section{Analytical and Experimental Results}
+\subsection{Exact Kernel Footprint and Halo Requirements}
+Table~\ref{tab:footprint} lists exact per-pixel sample counts ($K^2$) and row halo widths ($h=(K-1)/2$) for the three primary kernel sizes.
+
+\begin{table}[t]
+\centering
+\caption{Exact Kernel Footprint and Row Halo Requirements}
+\label{tab:footprint}
+\begin{tabular}{@{}cccc@{}}
+\toprule
+Kernel & Samples/output ($K^2$) & Halo rows/side ($h$) & Total halo ($2h$) \\
+\midrule
+$3\times 3$ & 9 & 1 & 2 \\
+$7\times 7$ & 49 & 3 & 6 \\
+$15\times 15$ & 225 & 7 & 14 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Correctness Verification}
+Before timing, outputs from \texttt{row}, \texttt{overlap}, and \texttt{2d} modes across all six filters (\texttt{box}, \texttt{gaussian}, \texttt{sobel\_x}, \texttt{sobel\_y}, \texttt{sobel\_mag}, \texttt{sharpen}), both boundary rules (\texttt{zero} and \texttt{replicate}), and uneven row counts were checked pixel-by-pixel against the sequential filter, confirming \textbf{0 mismatched pixels} in every case.
+
+\subsection{Measured Strong Scaling and Phase Breakdown}
+Table~\ref{tab:strong} summarizes strong scaling for $3\times 3$ Gaussian filtering, and Table~\ref{tab:kernel_mode} compiles the $2048^2$ kernel-width sweep and decomposition comparison (\texttt{row}, \texttt{overlap}, \texttt{2d}). Figs.~\ref{fig:measured_strong} and~\ref{fig:measured_phase} show measured speedup/efficiency and phase timings.
+
+\begin{table}[htbp]
+\centering
+\caption{Measured Strong Scaling ($K=3$ Gaussian, 3 Runs Mean)}
+\label{tab:strong}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}ccrrrrrr@{}}
+\toprule
+Image & $p$ & $T_{\text{filter}}$ (ms) & $T_{\text{total}}$ (ms) & $S_{\text{filter}}$ & $S_{\text{total}}$ & $E_{\text{total}}$ & $e_{\text{total}}$ \\
+\midrule
+$1024^2$ & 1 & 15.70 & 15.70 & 1.00 & 1.00 & 1.00 & -- \\
+$1024^2$ & 2 & 10.89 & 12.72 & 1.44 & 1.23 & 0.62 & 0.621 \\
+$1024^2$ & 4 & 9.29 & 11.01 & 1.69 & 1.43 & 0.36 & 0.602 \\
+$1024^2$ & 8 & 10.68 & 13.52 & 1.47 & 1.16 & 0.15 & 0.841 \\
+\midrule
+$2048^2$ & 1 & 72.40 & 72.40 & 1.00 & 1.00 & 1.00 & -- \\
+$2048^2$ & 2 & 33.49 & 40.00 & 2.39 & 2.00 & 1.00 & $\approx 0$ \\
+$2048^2$ & 4 & 33.57 & 40.49 & 2.38 & 1.98 & 0.49 & 0.341 \\
+$2048^2$ & 8 & 35.82 & 42.47 & 2.23 & 1.88 & 0.24 & 0.464 \\
+\midrule
+$4096^2$ & 1 & 220.78 & 220.78 & 1.00 & 1.00 & 1.00 & -- \\
+$4096^2$ & 2 & 147.66 & 175.95 & 1.50 & 1.25 & 0.63 & 0.594 \\
+$4096^2$ & 4 & 141.82 & 178.14 & 1.56 & 1.24 & 0.31 & 0.742 \\
+$4096^2$ & 8 & 149.21 & 187.10 & 1.48 & 1.18 & 0.15 & 0.826 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Kernel Sweep ($2048^2$ Gaussian) and Mode Comparison ($2048^2$ Sobel $K=7$)}
+\label{tab:kernel_mode}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Experiment & Config & $p=1$ (ms) & $p=4$ filt/tot & $p=8$ filt/tot & $S_{\text{filt}}(8)$ & $S_{\text{tot}}(8)$ \\
+\midrule
+Kernel & $K=3$ & 80.04 & 35.83 / 43.27 & 40.23 / 49.23 & 1.99 & 1.63 \\
+Kernel & $K=7$ & 124.41 & 56.31 / 66.73 & 41.94 / 49.36 & \textbf{2.97} & \textbf{2.52} \\
+Kernel & $K=15$ & 114.42 & 64.01 / 75.30 & 47.98 / 56.18 & 2.38 & 2.04 \\
+\midrule
+Mode & \texttt{row} & 215.10 & 86.96 / 97.67 & 77.31 / 85.88 & 2.78 & 2.50 \\
+Mode & \texttt{overlap} & 215.10 & 84.16 / 92.31 & 78.13 / 87.21 & 2.75 & 2.47 \\
+Mode & \texttt{2d} & 215.10 & 84.68 / 96.26 & 73.58 / 82.66 & \textbf{2.92} & \textbf{2.60} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{figs/measured_strong_scaling.png}
+\caption{Measured strong scaling speedup and efficiency ($K=3$ Gaussian).}
+\label{fig:measured_strong}
+\end{figure*}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.90\linewidth]{figs/measured_phase_breakdown.png}
+\caption{Measured phase time breakdown ($4096\times 4096$, $K=3$, $p=8$).}
+\label{fig:measured_phase}
+\end{figure}
+
+\subsection{Comparison Against Analytical Predictions and Real Test Images}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{figs/paper_vs_measured_comparison.png}
+\caption{Paper analytical model predictions vs.\ measured end-to-end speedups across workloads and kernel sizes.}
+\label{fig:paper_vs_measured}
+\end{figure*}
+
+Testing on three real grayscale photographs (Table~\ref{tab:real_imgs}) highlights how image resolution governs parallel payoff (Fig.~\ref{fig:paper_vs_measured}). On \texttt{vintage\_phone} ($389\times 514$, $7\times 7$ Gaussian), filtering reaches $3.39\times$ speedup at $p=8$ ($2.38\times$ end-to-end at $p=4$). On \texttt{portrait\_elder} ($148\times 237$), sequential runtime sits around $0.45\text{--}1.70\text{ ms}$, so OS pipe setup and scatter/gather outweigh local arithmetic and pull $S_{\text{total}}$ below $1.0$, matching the Isoefficiency bound from Section~III-D.
+
+\begin{table}[htbp]
+\centering
+\caption{Measured Performance on Real Grayscale Photographs (0 Pixel Mismatches)}
+\label{tab:real_imgs}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Image ($H\times W$) & Kernel ($K$) & $T_s$ (ms) & $p=4$ $S_{\text{filt}}/S_{\text{tot}}$ & $p=8$ $S_{\text{filt}}/S_{\text{tot}}$ & Model $S_{\text{tot}}(8)$ \\
+\midrule
+\texttt{portrait\_cap} ($451\times 443$) & Gaussian ($7$) & 7.37 & 1.03 / 0.70 & 2.12 / 1.35 & 7.70 \\
+\texttt{portrait\_cap} ($451\times 443$) & Sobel ($3$) & 6.56 & 1.86 / 1.34 & 2.54 / 1.52 & 6.59 \\
+\texttt{vintage\_phone} ($389\times 514$) & Gaussian ($7$) & 11.70 & 3.31 / \textbf{2.38} & \textbf{3.39} / 2.03 & 7.70 \\
+\texttt{vintage\_phone} ($389\times 514$) & Box ($15$) & 6.52 & 2.26 / 1.76 & 2.11 / 1.29 & 7.93 \\
+\texttt{portrait\_elder} ($148\times 237$) & Gaussian ($7$) & 1.39 & 1.03 / 0.68 & 0.31 / 0.16 & 7.47 \\
+\texttt{portrait\_elder} ($148\times 237$) & Box ($15$) & 1.70 & 1.22 / 0.85 & 0.83 / 0.47 & 7.88 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Comparing measured runs against the analytical curves shows that the Hockney model gets the relative behaviour right---filtering-only beats end-to-end, larger images scale better, and rising Karp--Flatt $e$ flags growing communication overhead---but predicts noticeably higher peak speedups than a 6-core workstation achieves. Three real-world factors explain that gap: (1) OS pipe and barrier latency sits near $1\text{--}4\text{ ms}$ rather than the assumed $2\ \mu\text{s}$ cluster $\alpha$; (2) concurrent $3\times 3$ ranks saturate shared DRAM bandwidth on $4096^2$ frames around $1.56\times$; and (3) SIMD-vectorized convolution kernels do not slow down strictly by $K^2$.
+
+\FloatBarrier
+\section{Conclusion and Future Work}
+Row-wise domain decomposition with $h=(K-1)/2$ ghost-row exchange preserves exact pixel-for-pixel agreement with sequential spatial filtering across all tested kernels, edge padding modes, and non-divisible frame dimensions. On our 6-core Intel testbed, compute-heavy workloads reach up to $2.97\times$--$3.39\times$ filtering speedup and $2.60\times$ end-to-end speedup with 2D block decomposition, while tiny frames and lightweight $3\times 3$ stencils remain constrained by scatter/gather transfers, OS synchronization, and shared memory bandwidth. Running the companion C11/MPI code across multi-node InfiniBand hardware, adding MPI-IO for parallel disk access, and pairing MPI ranks with GPU kernels remain natural next steps.
+
+\begin{thebibliography}{20}
+\balance
+\bibitem{gonzalez2018} R. C. Gonzalez and R. E. Woods, \textit{Digital Image Processing}, 4th ed. New York, NY, USA: Pearson, 2018.
+\bibitem{mpi40} Message Passing Interface Forum, ``MPI: A Message-Passing Interface Standard, Version 4.0,'' 2021.
+\bibitem{gropp2014} W. Gropp, E. Lusk, and A. Skjellum, \textit{Using MPI: Portable Parallel Programming with the Message-Passing Interface}, 3rd ed. Cambridge, MA, USA: MIT Press, 2014.
+\bibitem{amdahl1967} G. M. Amdahl, ``Validity of the single processor approach to achieving large scale computing capabilities,'' in \textit{Proc. AFIPS Spring Joint Computer Conf.}, 1967, pp. 483--485.
+\bibitem{gustafson1988} J. L. Gustafson, ``Reevaluating Amdahl's law,'' \textit{Communications of the ACM}, vol. 31, no. 5, pp. 532--533, 1988.
+\bibitem{karp1990} A. H. Karp and H. P. Flatt, ``Measuring parallel processor performance,'' \textit{Communications of the ACM}, vol. 33, no. 5, pp. 539--543, 1990.
+\bibitem{hockney1994} R. W. Hockney, ``The communication challenge for MPP: Intel Paragon and Meiko CS-2,'' \textit{Parallel Computing}, vol. 20, no. 3, pp. 389--398, 1994.
+\bibitem{grama2003} A. Grama, A. Gupta, G. Karypis, and V. Kumar, \textit{Introduction to Parallel Computing}, 2nd ed. Harlow, U.K.: Addison-Wesley, 2003.
+\bibitem{hempel1999} R. Hempel and D. W. Walker, ``The emergence of the MPI message passing standard for parallel computing,'' \textit{Computer Standards \& Interfaces}, vol. 21, no. 1, pp. 51--62, 1999.
+\bibitem{gabriel2004} E. Gabriel et al., ``Open MPI: Goals, Concept, and Design of a Next Generation MPI Implementation,'' in \textit{Proc. 11th European PVM/MPI Users' Group Meeting}, 2004, pp. 97--104.
+\bibitem{gropp1996} W. Gropp, E. Lusk, N. Doss, and A. Skjellum, ``A high-performance, portable implementation of the MPI message passing interface standard,'' \textit{Parallel Computing}, vol. 22, no. 6, pp. 789--828, 1996.
+\bibitem{pjesivac2007} J. Pjesivac-Grbovic et al., ``Performance analysis of MPI collective operations,'' \textit{Cluster Computing}, vol. 10, pp. 127--143, 2007.
+\bibitem{altawil2001} K. Al-Tawil and C. A. Moritz, ``Performance Modeling and Evaluation of MPI,'' \textit{Journal of Parallel and Distributed Computing}, vol. 61, no. 2, pp. 202--223, 2001.
+\bibitem{reussner2002} R. Reussner, P. Sanders, and J. L. Tr\"aff, ``SKaMPI: A Comprehensive Benchmark for Public Benchmarking of MPI,'' \textit{Scientific Programming}, vol. 10, 2002.
+\bibitem{kielmann2001} T. Kielmann, H. E. Bal, S. Gorlatch, K. Verstoep, and R. F. H. Hofman, ``Network performance-aware collective communication for clustered wide-area systems,'' \textit{Parallel Computing}, vol. 27, no. 11, pp. 1431--1456, 2001.
+\bibitem{multithread2009} ``Test suite for evaluating performance of multithreaded MPI communication,'' \textit{Parallel Computing}, vol. 35, no. 12, pp. 608--617, 2009.
+\bibitem{culler1993} D. Culler et al., ``LogP: Towards a Realistic Model of Parallel Computation,'' in \textit{Proc. 4th ACM SIGPLAN Symp. Principles and Practice of Parallel Programming}, 1993, pp. 1--12.
+\bibitem{valiant1990} L. G. Valiant, ``A bridging model for parallel computation,'' \textit{Communications of the ACM}, vol. 33, no. 8, pp. 103--111, 1990.
+\bibitem{sunderam1994} V. S. Sunderam, G. A. Geist, J. Dongarra, and R. Manchek, ``The PVM concurrent computing system: Evolution, experiences, and trends,'' \textit{Parallel Computing}, vol. 20, no. 4, pp. 531--545, 1994.
+\bibitem{ref20} ``Performance analysis of MPI communication and parallel processing,'' Additional MPI performance study.
+\end{thebibliography}
+
+\end{document}

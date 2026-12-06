@@ -138,7 +138,6 @@ Parallel_image_filtering/
 │   └── test_parallel_filtering.py # Unit & pixel-by-pixel equivalence tests across all modes
 ├── sample_images/                 # Pre-generated grayscale demo images
 ├── results/                       # Generated CSV benchmark data, system metadata & PNG figures
-├── paper/                         # Updated LaTeX paper source & PDF builder
 ├── app.py                         # Interactive Streamlit dashboard
 └── README.md
 ```
